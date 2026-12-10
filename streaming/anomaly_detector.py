@@ -80,13 +80,27 @@ def load_latest_model():
 # --- GESTIÓN DE BASE DE DATOS OPTIMIZADA ---
 class DatabaseManager:
     """Gestiona una conexión persistente reutilizable a PostgreSQL con auto-reconexión"""
+
     def __init__(self, config):
         self.config = config
         self.conn = None
+        self.intentos_reconexion = 0
 
     def get_connection(self):
-        if self.conn is None or self.conn.closed != 0:
+        """Devuelve una conexión abierta. Si se perdió, la restablece automáticamente."""
+        if self.conn is not None and self.conn.closed == 0:
+            return self.conn
+
+        self.intentos_reconexion += 1
+        print(f"[DB] Conexión perdida o no establecida. "
+              f"Reconectando a PostgreSQL (intento {self.intentos_reconexion})...")
+        try:
             self.conn = psycopg2.connect(**self.config)
+            print(f"[DB] Conexión a PostgreSQL restablecida correctamente.")
+        except Exception as e:
+            self.conn = None
+            print(f"[DB] No se pudo establecer conexión con PostgreSQL: {e}")
+            raise
         return self.conn
 
     def init_table(self):
@@ -106,10 +120,16 @@ class DatabaseManager:
             print("✅ Tabla 'cardiac_anomalies' verificada/inicializada en PostgreSQL.")
         except Exception as e:
             print(f"⚠️ Advertencia al inicializar tabla en DB: {e}")
+            if self.conn:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
 
     def save_anomaly(self, patient_id, timestamp, ecg_value, is_anomaly):
         try:
-            conn = self.get_connection()
+            conn = self.get_connection()  # reconecta automáticamente si la conexión se perdió
             with conn.cursor() as cur:
                 cur.execute("""
                     INSERT INTO cardiac_anomalies (patient_id, timestamp, ecg_value, is_anomaly)
@@ -118,13 +138,14 @@ class DatabaseManager:
             conn.commit()
         except Exception as e:
             print(f"Error guardando en DB: {e}")
-            # Resetear la conexión si se interrumpió el socket TCP
+            # Resetear la conexión si se interrumpió el socket TCP para forzar reconexión
             if self.conn:
                 try:
                     self.conn.close()
                 except Exception:
                     pass
-                self.conn = None
+            self.conn = None
+            raise  # el bucle principal lo registra y continúa con el siguiente mensaje
 
     def close(self):
         if self.conn and not self.conn.closed:
@@ -163,31 +184,34 @@ def run_anomaly_detector():
 
     try:
         for message in consumer:
-            data = message.value
-            p_id = data['patient_id']
-            val = data['ecg_value']
-            ts = data['timestamp']
+            try:
+                data = message.value
+                p_id = data['patient_id']
+                val = data['ecg_value']
+                ts = data['timestamp']
 
-            if p_id not in patient_buffers:
-                patient_buffers[p_id] = deque(maxlen=WINDOW_SIZE)
-            
-            # Agregar a la ventana deslizante
-            patient_buffers[p_id].append(val)
-
-            # Cuando la ventana está llena, realizamos la inferencia
-            if len(patient_buffers[p_id]) == WINDOW_SIZE:
-                # Convertir buffer a formato esperado por el modelo (1, WINDOW_SIZE)
-                input_data = np.array(list(patient_buffers[p_id])).reshape(1, -1)
+                if p_id not in patient_buffers:
+                    patient_buffers[p_id] = deque(maxlen=WINDOW_SIZE)
                 
-                # Predict: Isolation Forest devuelve -1 para anomalía, 1 para normal
-                prediction = model.predict(input_data)
-                is_anomaly = bool(prediction[0] == -1)
+                # Agregar a la ventana deslizante
+                patient_buffers[p_id].append(val)
 
-                if is_anomaly:
-                    print(f"🚨 ANOMALÍA DETECTADA | Paciente: {p_id} | Valor: {val:.4f}")
-                
-                # Guardamos el resultado en la Serving Layer a través de la conexión persistente
-                db.save_anomaly(p_id, ts, val, is_anomaly)
+                # Cuando la ventana está llena, realizamos la inferencia
+                if len(patient_buffers[p_id]) == WINDOW_SIZE:
+                    # Convertir buffer a formato esperado por el modelo (1, WINDOW_SIZE)
+                    input_data = np.array(list(patient_buffers[p_id])).reshape(1, -1)
+                    
+                    # Predict: Isolation Forest devuelve -1 para anomalía, 1 para normal
+                    prediction = model.predict(input_data)
+                    is_anomaly = bool(prediction[0] == -1)
+
+                    if is_anomaly:
+                        print(f"🚨 ANOMALÍA DETECTADA | Paciente: {p_id} | Valor: {val:.4f}")
+                    
+                    # Guardamos el resultado en la Serving Layer a través de la conexión persistente
+                    db.save_anomaly(p_id, ts, val, is_anomaly)
+            except Exception as e:
+                print(f"⚠️ Error procesando mensaje de Kafka, se continúa con el siguiente: {e}")
     except KeyboardInterrupt:
         print("\n[SPEED LAYER] Deteniendo detector...")
     finally:
