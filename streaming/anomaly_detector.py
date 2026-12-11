@@ -41,6 +41,14 @@ DB_CONFIG = {
 # Parámetros del modelo
 WINDOW_SIZE = 100  # Debe coincidir con el entrenamiento en batch/train_model.py
 
+# Cada cuántas muestras se ejecuta la inferencia. El modelo evalúa una ventana
+# de WINDOW_SIZE y cada predicción cuesta ~7-8 ms; hacerlo en cada muestra a
+# 100 Hz hace que el detector no siga el ritmo del sensor y su atraso crezca
+# hasta que Grafana deja de ver datos en su ventana "now-5m".
+# Con este valor se infiere a ~10 Hz, suficiente para detectar anomalías que
+# persisten en la ventana, y se siguen insertando TODAS las muestras en la BD.
+INFERENCE_STRIDE = max(1, int(os.getenv("INFERENCE_STRIDE", "10")))
+
 # --- GESTIÓN DE MODELO ---
 def load_latest_model():
     print(f"[SPEED LAYER] Conectando a MLflow en {MLFLOW_URI}...")
@@ -181,6 +189,8 @@ def run_anomaly_detector():
     # Diccionario para mantener ventanas deslizantes por paciente
     # Permite escalar a múltiples sensores simultáneos
     patient_buffers = {}
+    # Muestras transcurridas desde la última inferencia de cada paciente
+    patient_infer_counters = {}
 
     try:
         for message in consumer:
@@ -192,23 +202,31 @@ def run_anomaly_detector():
 
                 if p_id not in patient_buffers:
                     patient_buffers[p_id] = deque(maxlen=WINDOW_SIZE)
+                    patient_infer_counters[p_id] = 0
                 
                 # Agregar a la ventana deslizante
                 patient_buffers[p_id].append(val)
 
-                # Cuando la ventana está llena, realizamos la inferencia
+                # Cuando la ventana está llena, guardamos la muestra y, según el
+                # stride, ejecutamos la inferencia sobre la ventana actual.
                 if len(patient_buffers[p_id]) == WINDOW_SIZE:
-                    # Convertir buffer a formato esperado por el modelo (1, WINDOW_SIZE)
-                    input_data = np.array(list(patient_buffers[p_id])).reshape(1, -1)
-                    
-                    # Predict: Isolation Forest devuelve -1 para anomalía, 1 para normal
-                    prediction = model.predict(input_data)
-                    is_anomaly = bool(prediction[0] == -1)
+                    patient_infer_counters[p_id] += 1
+                    is_anomaly = False
 
-                    if is_anomaly:
-                        print(f"🚨 ANOMALÍA DETECTADA | Paciente: {p_id} | Valor: {val:.4f}")
+                    if patient_infer_counters[p_id] >= INFERENCE_STRIDE:
+                        patient_infer_counters[p_id] = 0
+                        # Convertir buffer a formato esperado por el modelo (1, WINDOW_SIZE)
+                        input_data = np.array(list(patient_buffers[p_id])).reshape(1, -1)
+
+                        # Predict: Isolation Forest devuelve -1 para anomalía, 1 para normal
+                        prediction = model.predict(input_data)
+                        is_anomaly = bool(prediction[0] == -1)
+
+                        if is_anomaly:
+                            print(f"🚨 ANOMALÍA DETECTADA | Paciente: {p_id} | Valor: {val:.4f}")
                     
-                    # Guardamos el resultado en la Serving Layer a través de la conexión persistente
+                    # Guardamos TODAS las muestras para que Grafana dibuje la línea
+                    # completa; solo las evaluadas pueden quedar marcadas como anomalía.
                     db.save_anomaly(p_id, ts, val, is_anomaly)
             except Exception as e:
                 print(f"⚠️ Error procesando mensaje de Kafka, se continúa con el siguiente: {e}")
